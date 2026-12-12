@@ -14,7 +14,7 @@ public static class RewriteCommand
 
     public static int Run(string[] args)
     {
-        AppPaths.ApplyRootOverride(args);
+        AppPaths.ApplyArguments(args);
         Logger.Init("engine");
         AppPaths.Ensure();
 
@@ -75,6 +75,8 @@ public static class RewriteCommand
 
         // 拿到任务锁之后才清空进度日志：否则并发预览会把正在运行任务的进度记录截断
         ProgressLog.Begin();
+        // 上次异常停止残留的标记不能让本次只读预览提前结束（任务锁已排除并发冲突）
+        StopFlag.ClearStale();
         try
         {
             return RunDrivesCore(drives, dryRun, quiet, scanRoot);
@@ -153,7 +155,7 @@ public static class RewriteCommand
             var result = LargeClusterRunner.Run(letter, media, clusterBytes, state, dryRun, scanRoot,
                 cpuThreshold: cpuThreshold, highSeconds: 10, lowSeconds: 10,
                 minFragmentPercent: minFrag, engineMode: engineMode, settings: prefs);
-            if (result.Status is "失败" or "部分成功") failed++;
+            if (result.Status is "失败" or "部分成功" or "无可改善" or "无可整理文件") failed++;
             var fragText = dryRun
                 ? $"碎片 {FormatFrag(result.PreFrag)} → 未改动（dry-run，整理后未测量）"
                 : result.PostFrag is null

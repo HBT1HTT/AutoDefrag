@@ -73,7 +73,7 @@ public static class RewriteReport
     }
 
     public static string BuildResult(RewritePlan plan, RewriteSummary summary, VolumeLayout? volumeBefore, VolumeLayout? volumeAfter,
-        double fragBefore, double fragAfter, MergeGate? mergeGate = null, MergeRunResult? mergeRun = null,
+        double? fragBefore, double? fragAfter, MergeGate? mergeGate = null, MergeRunResult? mergeRun = null,
         ExternalFragResult? winBefore = null, ExternalFragResult? winAfter = null, RewritePlan? firstPlan = null)
     {
         var sb = new StringBuilder();
@@ -116,8 +116,8 @@ public static class RewriteReport
             f.SizeBytes <= RewriteOptions.WindowsAnalyzedFileMaxBytes && f.ExtentCount >= 2 && f.FragmentedClusters >= 1);
         var aRelevantSelected = beforePlan.Candidates.Count(c =>
             c.Layout.SizeBytes <= RewriteOptions.WindowsAnalyzedFileMaxBytes);
-        sb.AppendLine($"处理前: 已分析文件碎片率={fragBefore:0.##}%  卷覆盖率={coverageBefore:0.##}%  已用数据覆盖率={coverageUsedBefore:0.##}%");
-        sb.AppendLine($"处理后: 已分析文件碎片率={fragAfter:0.##}%  卷覆盖率={coverageAfter:0.##}%  已用数据覆盖率={coverageUsedAfter:0.##}%");
+        sb.AppendLine($"处理前: 已分析文件碎片率={FragPercentText(fragBefore)}  卷覆盖率={coverageBefore:0.##}%  已用数据覆盖率={coverageUsedBefore:0.##}%");
+        sb.AppendLine($"处理后: 已分析文件碎片率={FragPercentText(fragAfter)}  卷覆盖率={coverageAfter:0.##}%  已用数据覆盖率={coverageUsedAfter:0.##}%");
         sb.AppendLine($"空闲簇={(volumeBefore?.FreeClusters ?? plan.Geometry.FreeClusters)} -> {(volumeAfter?.FreeClusters.ToString() ?? "--")}  " +
                       $"空闲区间={(volumeBefore?.FreeRunCount.ToString() ?? "--")} -> {(volumeAfter?.FreeRunCount.ToString() ?? "--")}  " +
                       $"最大连续空闲={(volumeBefore?.MaxFreeRunClusters.ToString() ?? "--")} -> {(volumeAfter?.MaxFreeRunClusters.ToString() ?? "--")} 簇");
@@ -125,7 +125,7 @@ public static class RewriteReport
         sb.AppendLine("口径对照（为什么两个数字差很多）:");
         sb.AppendLine("  口径            | 分子                                 | 分母         | 本次");
         sb.AppendLine($"  Windows /A      | Windows 计为“碎片”的空间（≤64MB 文件） | 整卷          | {winBefore?.FragPercent?.ToString("0.##") ?? "--"}% -> {winAfter?.FragPercent?.ToString("0.##") ?? "--"}%");
-        sb.AppendLine($"  本程序碎片率    | 已分析文件的可回收碎片簇              | 已分析文件的簇 | {fragBefore:0.##}% -> {fragAfter:0.##}%");
+        sb.AppendLine($"  本程序碎片率    | 已分析文件的可回收碎片簇              | 已分析文件的簇 | {FragPercentText(fragBefore)} -> {FragPercentText(fragAfter)}");
         sb.AppendLine($"  本程序覆盖率    | 已分析文件的簇                        | 整卷 / 已用簇  | {coverageBefore:0.##}% -> {coverageAfter:0.##}% / {coverageUsedBefore:0.##}% -> {coverageUsedAfter:0.##}%");
         sb.AppendLine("  关系：覆盖率说明“本程序看了多少”，碎片率说明“看到的部分有多碎”；/A 的分母是整卷，且只统计 ≤64MB 的文件，");
         sb.AppendLine("        所以 /A 的残留里永远包含本工具不处理的部分，覆盖率越低越不能把两个数字直接对比。");
@@ -310,6 +310,10 @@ public static class RewriteReport
         "Sample" => "首/中/尾抽样 SHA256（最快，只覆盖 3×4MB）",
         _ => "自动（≤2GB 全量，超过抽样）"
     };
+
+    /// <summary>本程序口径的碎片率：null 一律显示“未复核”，不能用 0% 填充失败结果。</summary>
+    private static string FragPercentText(double? value) =>
+        value is null ? "未复核（未知）" : $"{value:0.##}%";
 
     private static string FragText(ExternalFragResult? result)
     {

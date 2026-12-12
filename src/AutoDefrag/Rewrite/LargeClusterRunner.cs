@@ -45,7 +45,8 @@ public static class LargeClusterRunner
         // 命中阈值时 Check() 会原地阻塞，不再读写；回落并稳定后自动继续。
         var guard = new CpuGuard(cpuThreshold, highSeconds, lowSeconds);
         guard.Phase = "分析";
-        guard.StopRequested = () => File.Exists(AppPaths.StopFlagFile);
+        // 只读预览不响应停止标记：上次异常停止残留的标记不能让 dry-run 提前结束
+        guard.StopRequested = () => !dryRun && StopFlag.Exists;
 
         var lastCpuSave = DateTime.MinValue;
         guard.OnSample = cpu =>
@@ -546,7 +547,9 @@ public static class LargeClusterRunner
                 : summary.Results.Count == 0 && mergeRun is null
                     ? "无可整理文件"
                     : summary.Failed > 0 ? "部分成功"
-                    : summary.Succeeded == 0 && noImprove > 0 ? "无可改善"
+                    // 没有任何文件成功重写时，无论原因是“空闲太碎”还是“全部被跳过/占用”，
+                    // 都不能记成成功；否则用户会看到成功提示音而实际上什么都没做。
+                    : summary.Succeeded == 0 ? "无可改善"
                     : "成功";
 
         var winText = winBefore?.FragPercent is not null || winAfter?.FragPercent is not null
@@ -557,7 +560,7 @@ public static class LargeClusterRunner
             : $"，空闲合并={mergeRun.Status}";
         var message =
             $"{drive} 文件级整理完成：{Math.Max(1, summary.Rounds)} 轮（补扫 {summary.RelaxedRounds} 轮），成功 {summary.Succeeded}、失败 {summary.Failed}、跳过 {summary.Skipped}，" +
-            $"本程序口径 {fragBefore:0.##}% -> {fragAfter:0.##}%，覆盖率 {(coverageFinal is null ? "未知" : $"{coverageFinal:0.#}%")}（仅已分析文件）" +
+            $"本程序口径 {FormatFrag(fragBefore)} -> {FormatFrag(fragAfter)}，覆盖率 {(coverageFinal is null ? "未知" : $"{coverageFinal:0.#}%")}（仅已分析文件）" +
             winText + mergeText;
 
         // 空闲空间过于分散时，替身文件仍会被拆成多段；必须在结果里说清原因和可操作建议，不能只报“成功/跳过”。
@@ -566,6 +569,14 @@ public static class LargeClusterRunner
             message += $"，{noImprove} 个因卷内空闲空间过于分散未能改善" +
                        "（可开启“机械硬盘合并空闲空间”或先释放空间后重试）";
         }
+        else if (summary.Succeeded == 0 && summary.Skipped > 0)
+        {
+            message += $"，{summary.Skipped} 个候选文件全部跳过，没有文件被重写" +
+                       "（常见原因：文件正在使用、只读、权限不足、可用空间不足）";
+        }
+
+        if (fragAfter is null)
+            message += "，整理后碎片率未复核（重新分析失败，显示为未知，绝不按 0% 处理）";
 
         Logger.Info(message);
         Logger.Info($"报告: {reportPath ?? "(写入失败)"}");
@@ -583,8 +594,11 @@ public static class LargeClusterRunner
         return Math.Round(plan.Analysis.AnalyzedClusters * 100.0 / total, 1);
     }
 
-    /// <summary>整理后按“同一扫描范围”再算一次碎片率，避免拿整卷抽样结果和目录结果比较。</summary>
-    private static double ComputeResidualFragmentation(string drive, RewritePlan plan, RewriteSummary summary)
+    /// <summary>
+    /// 整理后按“同一扫描范围”再算一次碎片率，避免拿整卷抽样结果和目录结果比较。
+    /// 无法复核时返回 null（未知），绝不用 0% 冒充“整理后无碎片”。
+    /// </summary>
+    private static double? ComputeResidualFragmentation(string drive, RewritePlan plan, RewriteSummary summary)
     {
         var quick = VolumeAnalyzer.Analyze(drive, new RewriteOptions
         {
@@ -601,10 +615,10 @@ public static class LargeClusterRunner
             Guard = plan.Options.Guard
         });
 
-        if (quick is not null) return quick.FileFragmentationPercent;
+        if (quick is not null && quick.AnalyzedClusters > 0) return quick.FileFragmentationPercent;
 
         var before = plan.Analysis.AnalyzedClusters;
-        if (before <= 0) return 0.0;
+        if (before <= 0) return null;
         var reclaimed = summary.ReclaimedFragmentedClusters;
         return Math.Max(0, (plan.Analysis.AnalyzedFragmentedClusters - reclaimed) * 100.0 / before);
     }
@@ -680,7 +694,8 @@ public static class LargeClusterRunner
         var arguments = dryRun ? "文件级重写(dry-run)" : "文件级重写";
         Logger.Info($"{drive} {arguments} 结束: 状态={status} 说明={message}" + (reportPath is null ? string.Empty : $" 报告={reportPath}"));
 
-        var failed = status is "失败" or "部分成功";
+        // “无可改善/无可整理文件”不是成功：退出码必须是非 0，脚本不能把它们当作整理成功
+        var failed = status is "失败" or "部分成功" or "无可改善" or "无可整理文件";
         var mergeStatus = mergeRun?.Status ?? (mergeGate is null ? "未启用" : mergeGate.Allowed ? "未执行" : "未启用");
         var mergeDetail = mergeRun?.Detail ?? mergeGate?.Reason ?? string.Empty;
 

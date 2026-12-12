@@ -29,6 +29,12 @@ public static class AppPaths
 
     private static string? _root;
 
+    /// <summary>
+    /// 实例名：--instance 指定的测试/多开实例使用独立的单实例互斥体与任务锁，
+    /// 避免测试实例与正式实例互相阻塞。
+    /// </summary>
+    public static string InstanceName { get; private set; } = "AutoDefrag";
+
     public static string DataDir => Path.Combine(Root, "Data");
     public static string LogDir => Path.Combine(Root, "Logs");
 
@@ -80,6 +86,27 @@ public static class AppPaths
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// 一次性应用所有进程级参数：数据目录、实例名、任务 runid。
+    /// 三类参数在 UI、worker、dry-run 之间都要保持一致，因此统一在这里解析。
+    /// </summary>
+    public static void ApplyArguments(string[] args)
+    {
+        ApplyRootOverride(args);
+        ApplyInstance(args);
+        StopFlag.SetCurrentRunId(GetArgument(args, "--runid"));
+    }
+
+    /// <summary>解析 --instance；只接受短字母数字名，非法值回落到默认实例名。</summary>
+    public static void ApplyInstance(string[] args)
+    {
+        var value = (GetArgument(args, "--instance") ?? string.Empty).Trim();
+        InstanceName = value.Length is > 0 and <= 40 &&
+                       value.All(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.')
+            ? value
+            : "AutoDefrag";
     }
 
     private static string? GetArgument(string[] args, string name)

@@ -494,7 +494,9 @@ internal static class NtfsNative
     private const uint OwnerSecurityInformation = 0x00000001;
     private const uint GroupSecurityInformation = 0x00000002;
     private const uint DaclSecurityInformation = 0x00000004;
-    private const uint SecurityInformationAll = 0x00000007;
+    // OWNER|GROUP|DACL = 0x7；SACL(0x8) 故意不包含：本程序只保留并比对这三项，
+    // 不读取也不修改审计 ACL，避免“读取含 SACL、写回不含 SACL”造成的假不一致。
+    private const uint OwnerGroupDaclSecurityInformation = 0x00000007;
     private const uint SddlRevision1 = 1;
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -533,11 +535,11 @@ internal static class NtfsNative
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool EqualSid(IntPtr pSid1, IntPtr pSid2);
 
-    /// <summary>读取 Owner + Group + DACL 的 SDDL 文本；失败返回 null。</summary>
+    /// <summary>读取 Owner + Group + DACL 的 SDDL 文本（不含 SACL）；失败返回 null。</summary>
     public static string? TryGetSddl(string path)
     {
         var rc = GetNamedSecurityInfoW(
-            path, SeFileObject, SecurityInformationAll,
+            path, SeFileObject, OwnerGroupDaclSecurityInformation,
             out _, out _, out _, out _, out var sd);
         if (rc != 0)
         {
@@ -548,7 +550,7 @@ internal static class NtfsNative
         try
         {
             if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                    sd, SddlRevision1, SecurityInformationAll, out var textPtr, out _))
+                    sd, SddlRevision1, OwnerGroupDaclSecurityInformation, out var textPtr, out _))
             {
                 Logger.Warn($"安全描述符转 SDDL 失败({path}): Win32Error={Marshal.GetLastWin32Error()}");
                 return null;
@@ -592,7 +594,7 @@ internal static class NtfsNative
 
             var info = DaclSecurityInformation;
             var currentRc = GetNamedSecurityInfoW(
-                path, SeFileObject, SecurityInformationAll, out var currentOwner, out var currentGroup,
+                path, SeFileObject, OwnerGroupDaclSecurityInformation, out var currentOwner, out var currentGroup,
                 out _, out _, out var currentSd);
 
             if (currentRc == 0)

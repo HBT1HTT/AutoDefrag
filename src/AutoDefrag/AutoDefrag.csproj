@@ -5,6 +5,8 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
+    <!-- 由 SDK 生成 PerMonitorV2 DPI 感知，manifest 中不再手写 DPI 节点 -->
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <RootNamespace>AutoDefrag</RootNamespace>
     <AssemblyName>AutoDefrag</AssemblyName>
     <ApplicationIcon>Assets\AutoDefrag.ico</ApplicationIcon>

@@ -9,7 +9,8 @@ namespace AutoDefrag;
 /// </summary>
 public static class TaskGate
 {
-    private const string MutexName = @"Local\AutoDefrag.TaskGate";
+    /// <summary>按实例名隔离：--instance 的测试实例不再与正式实例互相阻塞。</summary>
+    private static string MutexName => @"Local\" + AppPaths.InstanceName + ".TaskGate";
 
     /// <summary>本进程当前持有的互斥量（只有真正执行任务时才持有）。</summary>
     private static Mutex? _held;

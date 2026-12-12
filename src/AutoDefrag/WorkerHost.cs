@@ -23,6 +23,8 @@ public static class WorkerHost
         Logger.Init("engine");
         try
         {
+            // 与 UI 使用同一份 runid/实例名/数据目录；重复调用是幂等的
+            AppPaths.ApplyArguments(args);
             AppPaths.Ensure();
 
             var mode = GetValue(args, "--worker") ?? "status";

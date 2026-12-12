@@ -66,6 +66,8 @@ public static class RewriteExecutor
         var creation = fileInfo.CreationTimeUtc;
         var lastWrite = fileInfo.LastWriteTimeUtc;
         var lastAccess = fileInfo.LastAccessTimeUtc;
+        // SDDL 读取/比对范围固定为 Owner + Group + DACL；SACL（审计 ACE）不在保留范围，
+        // 因此不会因“读了 SACL 但写不回”而把完全正常的 ACL 误判成不一致。
         var sddl = NtfsNative.TryGetSddl(path);
         var ads = NtfsNative.TryGetNamedStreams(path);
 
@@ -223,7 +225,17 @@ public static class RewriteExecutor
                 return Rollback(result, path, backupPath, "替换后区段数没有减少", started, beforeLayout, beforeExtents);
             }
 
-            // -------------------------------------------------- 8. 释放旧空间
+            // ------------------------------------------- 8. 元数据最终确认（必须在备份还在时）
+            // File.Replace 会把目标文件的部分元数据带进新文件，因此这里再按快照还原并回读校验。
+            // 校验失败立即用备份回滚：备份一旦先删，元数据错误就再也没有恢复手段。
+            if (!TryRestoreAndVerifyMetadata(path, creation, lastWrite, lastAccess, attributes, out var metadataError))
+            {
+                Logger.Warn($"[重写] {path} 替换后时间戳/属性校验失败: {metadataError}，回滚");
+                return Rollback(result, path, backupPath, "替换后时间戳/属性校验失败: " + metadataError,
+                    started, beforeLayout, beforeExtents);
+            }
+
+            // -------------------------------------------------- 9. 释放旧空间
             try
             {
                 if (File.Exists(backupPath)) File.Delete(backupPath);
@@ -232,9 +244,6 @@ public static class RewriteExecutor
             {
                 Logger.Warn($"[重写] {path} 旧数据备份删除失败（不影响新文件）: {ex.Message}；备份={backupPath}");
             }
-
-            // 时间戳/属性最终确认（File.Replace 可能带进目标文件的部分元数据）
-            TryRestoreTimestamps(path, creation, lastWrite, lastAccess, attributes);
 
             var done = new RewriteFileResult
             {
@@ -529,18 +538,39 @@ public static class RewriteExecutor
         }
     }
 
-    private static void TryRestoreTimestamps(string path, DateTime creation, DateTime lastWrite, DateTime lastAccess, FileAttributes attributes)
+    /// <summary>
+    /// 还原时间戳/属性并回读确认。返回 false 时调用方必须保留备份并回滚，
+    /// 不允许“元数据没还原成功但文件已经替换、备份已经删除”的状态。
+    /// </summary>
+    private static bool TryRestoreAndVerifyMetadata(
+        string path, DateTime creation, DateTime lastWrite, DateTime lastAccess, FileAttributes attributes,
+        out string error)
     {
+        error = string.Empty;
         try
         {
             File.SetCreationTimeUtc(path, creation);
             File.SetLastWriteTimeUtc(path, lastWrite);
             File.SetLastAccessTimeUtc(path, lastAccess);
             File.SetAttributes(path, attributes);
+
+            // 新 FileInfo，避免 FileInfo 自身的缓存掩盖回读差异；1ms 容差覆盖文件系统精度
+            var check = new FileInfo(path);
+            if (Math.Abs((check.CreationTimeUtc - creation).TotalMilliseconds) > 1)
+                error = $"创建时间 {check.CreationTimeUtc:O} != {creation:O}";
+            else if (Math.Abs((check.LastWriteTimeUtc - lastWrite).TotalMilliseconds) > 1)
+                error = $"修改时间 {check.LastWriteTimeUtc:O} != {lastWrite:O}";
+            else if (Math.Abs((check.LastAccessTimeUtc - lastAccess).TotalMilliseconds) > 1)
+                error = $"访问时间 {check.LastAccessTimeUtc:O} != {lastAccess:O}";
+            else if (check.Attributes != attributes)
+                error = $"属性 {check.Attributes} != {attributes}";
+
+            return error.Length == 0;
         }
         catch (Exception ex)
         {
-            Logger.Warn($"复核时恢复时间戳/属性失败 {path}: {ex.Message}");
+            error = ex.Message;
+            return false;
         }
     }
 

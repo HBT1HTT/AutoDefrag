@@ -15,6 +15,9 @@ public sealed class WorkerService
     public string? Mode { get; private set; }
     public bool IsAuto { get; private set; }
 
+    /// <summary>本次任务的 runid：停止标记用它区分“本次请求”和上次残留。</summary>
+    public string? RunId { get; private set; }
+
     public bool IsRunning
     {
         get
@@ -51,7 +54,8 @@ public sealed class WorkerService
             return false;
         }
 
-        var arguments = BuildArgumentList(mode, normalizedDrives, threshold, engine, minFragmentPercent, prefs);
+        RunId = Guid.NewGuid().ToString("N");
+        var arguments = BuildArgumentList(mode, normalizedDrives, threshold, engine, minFragmentPercent, prefs, RunId);
         var psi = new ProcessStartInfo
         {
             FileName = AppPaths.ExePath,
@@ -139,7 +143,7 @@ public sealed class WorkerService
     }
 
     private static List<string> BuildArgumentList(string mode, string[]? drives, int threshold, string engine,
-        int minFragmentPercent, DefragPreferences? prefs)
+        int minFragmentPercent, DefragPreferences? prefs, string runId)
     {
         var arguments = new List<string> { "--worker", mode };
         if (drives is { Length: > 0 })
@@ -191,6 +195,14 @@ public sealed class WorkerService
         // 数据目录由主进程指定：提权到另一个管理员账户时也能读写同一份状态/停止标记/结果
         arguments.Add("--datadir");
         arguments.Add(AppPaths.Root);
+        // runid 让 worker 能识别“用户刚提交的停止请求”；--instance 保持任务锁按实例隔离
+        arguments.Add("--runid");
+        arguments.Add(runId);
+        if (!string.Equals(AppPaths.InstanceName, "AutoDefrag", StringComparison.Ordinal))
+        {
+            arguments.Add("--instance");
+            arguments.Add(AppPaths.InstanceName);
+        }
         return arguments;
     }
 

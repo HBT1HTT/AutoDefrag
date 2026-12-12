@@ -916,9 +916,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         try
         {
-            AppPaths.Ensure();
-            File.WriteAllText(AppPaths.StopFlagFile,
-                $"stop requested at {DateTime.Now:yyyy-MM-dd HH:mm:ss}", System.Text.UTF8Encoding.UTF8);
+            // 带上本次任务的 runid：worker 启动时只会清掉上次的残留标记，
+            // 不会把用户刚刚提交的停止请求误判为“上次遗留”而删掉。
+            StopFlag.Request(_worker.RunId);
             StatusText = "正在停止";
             FooterHint = "已请求停止：当前文件做完就停，已完成的文件不会回滚";
             _stopping = true;

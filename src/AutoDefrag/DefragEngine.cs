@@ -56,8 +56,8 @@ public static class DefragEngine
         var qualityName = DefragQualityPresets.Match(prefs)?.Name
                           ?? (prefs.Quality == DefragQualityPresets.Custom ? "自定义" : DefragQualityPresets.Get(prefs.Quality).Name);
 
-        // 上次可能残留停止标记（例如在 worker 完成后才创建的），开始时清掉，避免本次一启动就停
-        ClearStopFlag();
+        // 只清理上次遗留的停止标记；用户刚提交、带本次 runid 的请求必须保留
+        StopFlag.ClearStale();
         ProgressLog.Begin();
 
         var modeText = EngineResolver.ModeText(engineMode);
@@ -161,7 +161,8 @@ public static class DefragEngine
                 // 必须明确写日志/进度/结果说明，避免用户误以为“点了没反应”。
                 if (prefs.SsdOptimizeOnly && media == DiskMediaKind.Ssd)
                 {
-                    var optimize = BuildPlan(drive, media, null, volumeBytes, freeBytes, clusterBytes);
+                    var optimize = BuildPlan(drive, media, null, volumeBytes, freeBytes, clusterBytes,
+                        allowLargeClusterSystem: prefs.AllowLargeClusterSystem);
                     Logger.Info($"{drive} 是固态硬盘且存储块为 {DiskService.ClusterText(clusterBytes)}：" +
                                 "按设置跳过文件级重写（避免写入磨损），改为系统优化 " + optimize.CommandLine);
                     ProgressLog.Append($"{drive} 固态硬盘：不做文件级重写（避免写入磨损），改为系统优化 {optimize.Arguments}");
@@ -233,7 +234,8 @@ public static class DefragEngine
                 ProgressLog.Append($"{drive} 空闲空间合并: {(mergeGate.Allowed ? "启用 /X" : "不启用")}（{mergeGate.Reason}）");
             }
 
-            var plan = BuildPlan(drive, media, preFrag, volumeBytes, freeBytes, clusterBytes, mergeGate);
+            var plan = BuildPlan(drive, media, preFrag, volumeBytes, freeBytes, clusterBytes, mergeGate,
+                prefs.AllowLargeClusterSystem);
             Logger.Info($"计划 {drive}: 类型={DiskService.MediaText(media)} 存储块={DiskService.ClusterText(clusterBytes)} " +
                         $"整理方式={decision} 命令={plan.CommandLine} 原因={plan.Reason}");
             ProgressLog.Append($"{drive} 计划: {plan.CommandLine}；{decision}");
@@ -257,7 +259,8 @@ public static class DefragEngine
             if (plan.MergeRequested && !DefragOutcomeClassifier.IsSuccessful(run.Status))
             {
                 var fallback = BuildPlan(drive, media, preFrag, volumeBytes, freeBytes, clusterBytes,
-                    new MergeGate(false, "合并空闲空间失败，回退为只整理碎片", preFrag, 0, null));
+                    new MergeGate(false, "合并空闲空间失败，回退为只整理碎片", preFrag, 0, null),
+                    prefs.AllowLargeClusterSystem);
                 Logger.Warn($"{drive} 合并空闲空间未成功（{run.Status}, exit={FormatExit(run.ExitCode)}, 错误码={run.ErrorCode ?? "无"}），" +
                             $"回退为 {fallback.CommandLine}");
                 ProgressLog.Append($"{drive} 合并空闲空间未成功（{run.Status}），回退为只整理碎片");
@@ -331,7 +334,7 @@ public static class DefragEngine
             WriteLastRunDate();
         }
 
-        ClearStopFlag();
+        StopFlag.Clear();
 
         state.Stage = "完成";
         state.Drive = string.Empty;
@@ -363,7 +366,7 @@ public static class DefragEngine
 
         Logger.Info($"================ 开始检查磁盘碎片: 目标={string.Join(",", targets)} ================");
         // 每次新检查都从干净状态开始；上次异常退出残留的停止标记不应中断本次检查
-        ClearStopFlag();
+        StopFlag.ClearStale();
         ProgressLog.Begin();
         ProgressLog.Append($"开始检查碎片：目标={string.Join(",", targets)}");
 
@@ -478,7 +481,7 @@ public static class DefragEngine
         ProgressLog.Append(stopped ? "碎片检查已停止" : "碎片检查完成");
 
         // 停止标记只对“本次检查”有效；检查结束即清理，避免残留影响下一次整理
-        ClearStopFlag();
+        StopFlag.Clear();
         if (stopped) return 4;
 
         var unreadable = file.Drives.Count(d => !d.Probed);
@@ -504,11 +507,13 @@ public static class DefragEngine
     /// </summary>
     private static DefragPlan BuildPlan(
         string drive, DiskMediaKind media, double? preFrag, long volumeBytes, long freeBytes, int clusterBytes,
-        MergeGate? mergeGate = null)
+        MergeGate? mergeGate = null, bool allowLargeClusterSystem = false)
     {
         var largeCluster = DiskService.IsLargeCluster(clusterBytes);
         var prefix = largeCluster
-            ? $"【大簇卷：存储块 {DiskService.ClusterText(clusterBytes)} 大于 4KB，系统整理默认跳过，可在设置中手动允许】"
+            ? allowLargeClusterSystem
+                ? $"【大簇卷：存储块 {DiskService.ClusterText(clusterBytes)} 大于 4KB，已按设置手动允许系统整理】"
+                : $"【大簇卷：存储块 {DiskService.ClusterText(clusterBytes)} 大于 4KB，系统整理默认跳过，可在设置中手动允许】"
             : string.Empty;
 
         if (media == DiskMediaKind.Hdd)
@@ -700,15 +705,16 @@ public static class DefragEngine
                             state.Suspended = suspendedBase + suspended;
                             state.Message = $"CPU 过高，已暂停 {drive} 的{plan.Verb}";
                             Logger.Warn($"CPU 连续 > {cpuThreshold}% 达 {highSeconds}s  ->  暂停整理程序 (PID={process.Id}, 当前CPU={cpu:N1}%)");
+                            phase = "Suspended";   // 只有真正挂起成功才切换状态
+                            highCount = 0;
+                            lowCount = 0;
                         }
                         else
                         {
-                            Logger.Warn($"暂停整理程序失败: {error}");
+                            Logger.Warn($"暂停整理程序失败: {error}；进程仍在运行，稍后重试");
+                            // 进程未被挂起，不能进入 Suspended，否则停止时会尝试恢复一个从未暂停的进程
+                            highCount = Math.Max(0, highSeconds / 2);
                         }
-
-                        phase = "Suspended";
-                        highCount = 0;
-                        lowCount = 0;
                     }
                 }
                 else
@@ -729,15 +735,15 @@ public static class DefragEngine
                             state.Resumed = resumedBase + resumed;
                             state.Message = $"正在{plan.Verb} {drive}";
                             Logger.Info($"CPU 回落并稳定 {lowSeconds}s  ->  继续整理程序 (PID={process.Id}, 当前CPU={cpu:N1}%)");
+                            phase = "Running";
+                            highCount = 0;
+                            lowCount = 0;
                         }
                         else
                         {
-                            Logger.Warn($"继续整理程序失败: {error}");
+                            Logger.Warn($"继续整理程序失败: {error}；保持挂起状态并重试");
+                            lowCount = Math.Max(0, lowSeconds / 2);
                         }
-
-                        phase = "Running";
-                        highCount = 0;
-                        lowCount = 0;
                     }
                 }
                 else
@@ -996,15 +1002,15 @@ public static class DefragEngine
                             Logger.Warn($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] CPU 连续 > {cpuThreshold}% 达 {highSeconds}s -> " +
                                         $"暂停 defrag {drive} /A（阶段={stage}, PID={process.Id}, 实测={cpu:N1}%, 阈值={cpuThreshold}%, 第 {suspended} 次）");
                             ProgressLog.Append($"{drive} CPU {cpu:N1}% > {cpuThreshold}%（持续 {highSeconds}s），已暂停 /A {stage}（第 {suspended} 次）");
+                            phase = "Suspended";   // 只有真正挂起成功才切换状态
+                            highCount = 0;
+                            lowCount = 0;
                         }
                         else
                         {
-                            Logger.Warn($"暂停 /A {stage}进程失败: {error}");
+                            Logger.Warn($"暂停 /A {stage}进程失败: {error}；进程仍在运行，稍后重试");
+                            highCount = Math.Max(0, highSeconds / 2);
                         }
-
-                        phase = "Suspended";
-                        highCount = 0;
-                        lowCount = 0;
                     }
                 }
                 else
@@ -1027,15 +1033,15 @@ public static class DefragEngine
                             Logger.Info($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] CPU 回落并稳定 {lowSeconds}s（实测={cpu:N1}% ≤ 阈值={cpuThreshold}%）-> " +
                                         $"继续 defrag {drive} /A（阶段={stage}, PID={process.Id}, 第 {resumed} 次）");
                             ProgressLog.Append($"{drive} CPU 回落到 {cpu:N1}%，继续 /A {stage}（第 {resumed} 次）");
+                            phase = "Running";
+                            highCount = 0;
+                            lowCount = 0;
                         }
                         else
                         {
-                            Logger.Warn($"继续 /A {stage}进程失败: {error}");
+                            Logger.Warn($"继续 /A {stage}进程失败: {error}；保持挂起状态并重试");
+                            lowCount = Math.Max(0, lowSeconds / 2);
                         }
-
-                        phase = "Running";
-                        highCount = 0;
-                        lowCount = 0;
                     }
                 }
                 else
@@ -1190,23 +1196,6 @@ public static class DefragEngine
     }
 
     private static string FormatFrag(double? value) => value is null ? "--" : $"{value:0.##}%";
-
-    /// <summary>开始新任务前清掉上次遗留的停止标记。</summary>
-    private static void ClearStopFlag()
-    {
-        try
-        {
-            if (File.Exists(AppPaths.StopFlagFile))
-            {
-                File.Delete(AppPaths.StopFlagFile);
-                Logger.Info("已清理上次遗留的停止标记");
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn("清理停止标记失败: " + ex.Message);
-        }
-    }
 
     /// <summary>
     /// 把本次真实整理的结果回填到 drive_status.json。

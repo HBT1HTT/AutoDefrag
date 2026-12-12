@@ -13,6 +13,14 @@ public partial class App : System.Windows.Application
 {
     public static App Instance => (App)Current;
 
+    // manifest 中的 DPI 节点已移到项目属性/API 配置；这里必须在任何窗口创建前
+    // 显式启用 PerMonitorV2，否则高 DPI 屏上会退回系统缩放、界面发虚。
+    static App()
+    {
+        try { WinForms.Application.SetHighDpiMode(WinForms.HighDpiMode.PerMonitorV2); }
+        catch { /* 不支持的旧系统保持默认行为，不影响启动 */ }
+    }
+
     private readonly ConfigStore _store = new();
     private Mutex? _mutex;
     private EventWaitHandle? _showEvent;
@@ -30,7 +38,9 @@ public partial class App : System.Windows.Application
     {
         base.OnStartup(e);
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
-        _instanceName = GetInstanceName(e.Args);
+        // 实例名要在 worker / dry-run 分支之前就绪：任务互斥量也按实例隔离
+        AppPaths.ApplyInstance(e.Args);
+        _instanceName = AppPaths.InstanceName;
 
         DispatcherUnhandledException += (_, args) =>
         {
@@ -42,7 +52,7 @@ public partial class App : System.Windows.Application
         {
             // 提权可能切换到另一个管理员账户，%LocalAppData% 会变成别人的；
             // 使用主进程传入的数据目录，保证进度/状态/停止标记写在同一个地方
-            AppPaths.ApplyRootOverride(e.Args);
+            AppPaths.ApplyArguments(e.Args);
             StartWorker(e.Args);
             return;
         }
@@ -56,7 +66,7 @@ public partial class App : System.Windows.Application
         }
 
         // --datadir 用于测试隔离/便携运行；正常启动不传该参数时仍使用 %LocalAppData%\AutoDefrag。
-        AppPaths.ApplyRootOverride(e.Args);
+        AppPaths.ApplyArguments(e.Args);
         AppPaths.Ensure();
         Logger.Init("app");
         ToolTipGuard.Initialize();
@@ -223,29 +233,6 @@ public partial class App : System.Windows.Application
             Name = "show-window-listener"
         };
         thread.Start();
-    }
-
-    // ------------------------------------------------------------------ 测试隔离
-
-    /// <summary>
-    /// --instance &lt;name&gt;：为测试/多开使用独立的单实例互斥体与唤起事件，避免与正在运行的正式实例互相干扰。
-    /// 只接受短字母数字名；非法值回落到默认实例名。
-    /// </summary>
-    private static string GetInstanceName(string[] args)
-    {
-        for (var i = 0; i < args.Length - 1; i++)
-        {
-            if (!string.Equals(args[i], "--instance", StringComparison.OrdinalIgnoreCase)) continue;
-
-            var value = (args[i + 1] ?? string.Empty).Trim();
-            if (value.Length is > 0 and <= 40 &&
-                value.All(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.'))
-            {
-                return value;
-            }
-        }
-
-        return "AutoDefrag";
     }
 
     // ------------------------------------------------------------------ 托盘
